@@ -786,6 +786,8 @@ def _create_order(
     Current user's language is saved in the order so we can later determine
     which language to use when sending email.
     """
+    from django.db.utils import IntegrityError
+
     from ..order.utils import add_gift_cards_to_order
 
     checkout = checkout_info.checkout
@@ -804,15 +806,22 @@ def _create_order(
         if checkout_info.channel.automatically_confirm_all_new_orders
         else OrderStatus.UNCONFIRMED
     )
-    order = Order.objects.create(
-        **order_data,
-        checkout_token=str(checkout.token),
-        status=status,
-        origin=OrderOrigin.CHECKOUT,
-        channel=checkout_info.channel,
-        should_refresh_prices=False,
-        tax_exemption=checkout_info.checkout.tax_exemption,
-    )
+
+    try:
+        order = Order.objects.create(
+            **order_data,
+            checkout_token=str(checkout.token),
+            status=status,
+            origin=OrderOrigin.CHECKOUT,
+            channel=checkout_info.channel,
+            should_refresh_prices=False,
+            tax_exemption=checkout_info.checkout.tax_exemption,
+        )
+    except IntegrityError:
+        order = Order.objects.filter(checkout_token=checkout.token).first()
+        if order is not None:
+            return order
+        raise
 
     _create_order_discount(order, checkout_info)
 
@@ -1783,26 +1792,65 @@ def complete_checkout_with_transaction(
     private_metadata_list: list | None = None,
     is_automatic_completion: bool = False,
 ) -> Order | None:
+    checkout_pk = checkout_info.checkout.pk
     try:
-        _prepare_checkout_with_transactions(
-            manager=manager,
-            checkout_info=checkout_info,
-            lines=lines,
-            redirect_url=redirect_url,
-        )
+        with transaction_with_commit_on_errors():
+            checkout = (
+                Checkout.objects.select_for_update().filter(pk=checkout_pk).first()
+            )
+            if not checkout:
+                order = Order.objects.get_by_checkout_token(checkout_pk)
+                return order
 
-        return create_order_from_checkout(
-            checkout_info=checkout_info,
-            manager=manager,
-            user=user,
-            app=app,
-            delete_checkout=True,
-            metadata_list=metadata_list,
-            private_metadata_list=private_metadata_list,
-            is_automatic_completion=is_automatic_completion,
-        )
+            order = Order.objects.filter(checkout_token=checkout.token).first()
+            if order is not None:
+                return order
+
+            if checkout.completing_started_at is not None:
+                order = Order.objects.filter(checkout_token=checkout.token).first()
+                if order is not None:
+                    return order
+                raise ValidationError(
+                    {
+                        "checkout": ValidationError(
+                            "Checkout is already being processed.",
+                            code=CheckoutErrorCode.INVALID.value,
+                        )
+                    }
+                )
+
+            checkout.completing_started_at = timezone.now()
+            checkout.save(update_fields=["completing_started_at"])
+
+        try:
+            _prepare_checkout_with_transactions(
+                manager=manager,
+                checkout_info=checkout_info,
+                lines=lines,
+                redirect_url=redirect_url,
+            )
+
+            return create_order_from_checkout(
+                checkout_info=checkout_info,
+                manager=manager,
+                user=user,
+                app=app,
+                delete_checkout=True,
+                metadata_list=metadata_list,
+                private_metadata_list=private_metadata_list,
+                is_automatic_completion=is_automatic_completion,
+            )
+        except Exception:
+            with transaction_with_commit_on_errors():
+                checkout = (
+                    Checkout.objects.select_for_update().filter(pk=checkout_pk).first()
+                )
+                if checkout and checkout.completing_started_at is not None:
+                    checkout.completing_started_at = None
+                    checkout.save(update_fields=["completing_started_at"])
+            raise
     except Checkout.DoesNotExist:
-        order = Order.objects.get_by_checkout_token(checkout_info.checkout.token)
+        order = Order.objects.get_by_checkout_token(checkout_pk)
         return order
     except NotApplicable as e:
         raise ValidationError(

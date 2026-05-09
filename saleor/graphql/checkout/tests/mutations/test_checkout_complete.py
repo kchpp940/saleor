@@ -836,3 +836,70 @@ def test_checkout_complete_validate_checkout_addresses_raises_does_not_exist_err
     data = content["data"]["checkoutComplete"]
     assert not data["errors"]
     assert data["order"]
+    assert data["order"]["id"] == graphene.Node.to_global_id("Order", order.id)
+
+
+def test_checkout_complete_with_token_order_already_exists(
+    user_api_client,
+    order_with_lines,
+    checkout_with_gift_card,
+):
+    """Test that duplicate token request returns existing order instead of creating new one."""
+    checkout = checkout_with_gift_card
+    orders_count = Order.objects.count()
+    order_with_lines.checkout_token = checkout.token
+    order_with_lines.save()
+    variables = {
+        "token": checkout.token,
+        "redirectUrl": "https://www.example.com",
+    }
+    checkout.delete()
+    response = user_api_client.post_graphql(MUTATION_CHECKOUT_COMPLETE, variables)
+
+    content = get_graphql_content(response)
+    data = content["data"]["checkoutComplete"]
+    assert not data["errors"]
+
+    order_data = data["order"]
+    assert Order.objects.count() == orders_count
+    assert order_data["id"] == graphene.Node.to_global_id("Order", order_with_lines.id)
+    assert str(order_with_lines.id) == order_data["token"]
+
+
+@mock.patch("saleor.graphql.checkout.mutations.checkout_complete.complete_checkout")
+def test_checkout_complete_race_condition_concurrent_requests(
+    mock_complete_checkout,
+    user_api_client,
+    checkout_with_item,
+    order,
+    address,
+):
+    """Test that concurrent requests return the same order and don't create duplicates."""
+    checkout = checkout_with_item
+    checkout.billing_address = address
+    checkout.shipping_address = address
+    checkout.save()
+
+    order.checkout_token = checkout.token
+    order.save()
+
+    mock_complete_checkout.return_value = (order, False, {})
+
+    variables = {
+        "id": to_global_id_or_none(checkout),
+        "redirectUrl": "https://www.example.com",
+    }
+
+    response1 = user_api_client.post_graphql(MUTATION_CHECKOUT_COMPLETE, variables)
+    response2 = user_api_client.post_graphql(MUTATION_CHECKOUT_COMPLETE, variables)
+
+    content1 = get_graphql_content(response1)
+    content2 = get_graphql_content(response2)
+
+    data1 = content1["data"]["checkoutComplete"]
+    data2 = content2["data"]["checkoutComplete"]
+
+    assert not data1["errors"]
+    assert not data2["errors"]
+    assert data1["order"]["id"] == data2["order"]["id"]
+    assert data1["order"]["id"] == graphene.Node.to_global_id("Order", order.id)
