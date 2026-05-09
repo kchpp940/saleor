@@ -252,3 +252,84 @@ def test_order_cancel_skip_trigger_webhooks(
         any_order=True,
     )
     assert not mocked_send_webhook_request_sync.called
+
+
+def test_order_cancel_graphql_unfulfilled_order_clears_allocations(
+    staff_api_client,
+    permission_group_manage_orders,
+    order_with_lines,
+):
+    from .....warehouse.models import Allocation, Stock
+    from .....warehouse.tests.utils import get_quantity_allocated_for_stock
+
+    permission_group_manage_orders.user_set.add(staff_api_client.user)
+    order = order_with_lines
+    order.status = OrderStatus.UNFULFILLED
+    order.save(update_fields=["status"])
+
+    order_lines = list(order.lines.all())
+    stocks = []
+    initial_stock_quantities = []
+    initial_allocated_quantities = []
+
+    for order_line in order_lines:
+        stock = Stock.objects.get(product_variant=order_line.variant)
+        stocks.append(stock)
+        initial_stock_quantities.append(stock.quantity)
+        initial_allocated_quantities.append(get_quantity_allocated_for_stock(stock))
+
+    assert Allocation.objects.filter(
+        order_line__order=order, quantity_allocated__gt=0
+    ).exists()
+
+    order_id = graphene.Node.to_global_id("Order", order.id)
+    variables = {"id": order_id}
+    response = staff_api_client.post_graphql(MUTATION_ORDER_CANCEL, variables)
+    content = get_graphql_content(response)
+    data = content["data"]["orderCancel"]
+    assert not data["errors"]
+    assert data["order"]["status"] == OrderStatus.CANCELED.upper()
+
+    order.refresh_from_db()
+    assert order.status == OrderStatus.CANCELED
+
+    assert not Allocation.objects.filter(
+        order_line__order=order, quantity_allocated__gt=0
+    ).exists()
+
+    for stock, initial_qty, initial_allocated in zip(
+        stocks, initial_stock_quantities, initial_allocated_quantities
+    ):
+        stock.refresh_from_db()
+        assert stock.quantity == initial_qty
+        assert get_quantity_allocated_for_stock(stock) == 0
+
+
+def test_order_cancel_graphql_with_fulfillment_canceled(
+    staff_api_client,
+    permission_group_manage_orders,
+    fulfilled_order_with_all_cancelled_fulfillments,
+):
+    from .....warehouse.models import Allocation
+
+    permission_group_manage_orders.user_set.add(staff_api_client.user)
+    order = fulfilled_order_with_all_cancelled_fulfillments
+
+    assert Allocation.objects.filter(
+        order_line__order=order, quantity_allocated__gt=0
+    ).exists()
+
+    order_id = graphene.Node.to_global_id("Order", order.id)
+    variables = {"id": order_id}
+    response = staff_api_client.post_graphql(MUTATION_ORDER_CANCEL, variables)
+    content = get_graphql_content(response)
+    data = content["data"]["orderCancel"]
+    assert not data["errors"]
+    assert data["order"]["status"] == OrderStatus.CANCELED.upper()
+
+    order.refresh_from_db()
+    assert order.status == OrderStatus.CANCELED
+
+    assert not Allocation.objects.filter(
+        order_line__order=order, quantity_allocated__gt=0
+    ).exists()

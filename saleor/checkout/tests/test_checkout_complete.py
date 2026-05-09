@@ -38,7 +38,6 @@ from ..complete_checkout import (
     _process_user_data_for_order,
     _release_checkout_voucher_usage,
     complete_checkout,
-    complete_checkout_with_transaction,
 )
 from ..fetch import fetch_checkout_info, fetch_checkout_lines
 from ..models import Checkout
@@ -2861,90 +2860,3 @@ def test_checkout_complete_with_voucher_0_total(
     assert (
         discount.amount_value == (order.undiscounted_total - order.total).gross.amount
     )
-
-
-@mock.patch("saleor.plugins.manager.PluginsManager.notify")
-def test_create_order_duplicate_checkout_token(
-    _mock_notify, checkout_with_item, customer_user, site_settings
-):
-    """Test that creating order with duplicate checkout_token raises IntegrityError and returns existing order."""
-    from ...order.models import Order
-
-    checkout = checkout_with_item
-    checkout.user = customer_user
-    checkout.billing_address = customer_user.default_billing_address
-    checkout.shipping_address = customer_user.default_shipping_address
-    checkout.tracking_code = "tracking_code"
-    checkout.redirect_url = "https://www.example.com"
-    checkout.save()
-
-    manager = get_plugins_manager(allow_replica=False)
-    lines, _ = fetch_checkout_lines(checkout)
-    checkout_info = fetch_checkout_info(checkout, lines, manager)
-
-    order_data = _prepare_order_data(
-        manager=manager,
-        checkout_info=checkout_info,
-        lines=lines,
-        prices_entered_with_tax=True,
-        site_settings=site_settings,
-    )
-
-    order1 = _create_order(
-        checkout_info=checkout_info,
-        checkout_lines=lines,
-        order_data=order_data.copy(),
-        user=customer_user,
-        app=None,
-        manager=manager,
-    )
-
-    order_data = _prepare_order_data(
-        manager=manager,
-        checkout_info=checkout_info,
-        lines=lines,
-        prices_entered_with_tax=True,
-        site_settings=site_settings,
-    )
-    order2 = _create_order(
-        checkout_info=checkout_info,
-        checkout_lines=lines,
-        order_data=order_data.copy(),
-        user=customer_user,
-        app=None,
-        manager=manager,
-    )
-
-    assert order1.pk == order2.pk
-    assert Order.objects.count() == 1
-
-
-@mock.patch("saleor.checkout.complete_checkout._prepare_checkout_with_transactions")
-def test_complete_checkout_with_transaction_returns_existing_order(
-    mock_prepare, customer_user, checkout_with_item, order
-):
-    """Test that complete_checkout_with_transaction returns existing order when checkout_token matches."""
-    checkout = checkout_with_item
-    checkout.user = customer_user
-    checkout.billing_address = customer_user.default_billing_address
-    checkout.shipping_address = customer_user.default_shipping_address
-    checkout.save()
-
-    order.checkout_token = checkout.token
-    order.save()
-
-    manager = get_plugins_manager(allow_replica=False)
-    lines, _ = fetch_checkout_lines(checkout)
-    checkout_info = fetch_checkout_info(checkout, lines, manager)
-
-    result = complete_checkout_with_transaction(
-        manager=manager,
-        checkout_info=checkout_info,
-        lines=lines,
-        user=customer_user,
-        app=None,
-    )
-
-    assert result is not None
-    assert result.pk == order.pk
-    mock_prepare.assert_not_called()

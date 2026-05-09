@@ -392,6 +392,150 @@ def test_restock_fulfillment_lines(fulfilled_order, warehouse):
     )
 
 
+def test_restock_fulfillment_lines_with_multiple_warehouses(
+    order_with_lines, warehouses_with_shipping_zone, site_settings
+):
+    from ...order.actions import fulfill_order_lines
+    from ...order.fetch import OrderLineInfo
+    from ...order.models import Fulfillment, FulfillmentLine
+
+    order = order_with_lines
+    warehouse1, warehouse2 = warehouses_with_shipping_zone
+    order_lines = list(order.lines.all())
+    line1, line2 = order_lines[0], order_lines[1]
+    variant1, variant2 = line1.variant, line2.variant
+
+    stock1 = Stock.objects.create(
+        warehouse=warehouse1, product_variant=variant1, quantity=10
+    )
+    stock2 = Stock.objects.create(
+        warehouse=warehouse2, product_variant=variant2, quantity=10
+    )
+
+    fulfillment = Fulfillment.objects.create(order=order, status=FulfillmentStatus.FULFILLED)
+    FulfillmentLine.objects.create(
+        fulfillment=fulfillment, order_line=line1, quantity=2, stock=stock1
+    )
+    FulfillmentLine.objects.create(
+        fulfillment=fulfillment, order_line=line2, quantity=3, stock=stock2
+    )
+
+    fulfill_order_lines(
+        [
+            OrderLineInfo(
+                line=line1, quantity=2, variant=variant1, warehouse_pk=warehouse1.pk
+            ),
+            OrderLineInfo(
+                line=line2, quantity=3, variant=variant2, warehouse_pk=warehouse2.pk
+            ),
+        ],
+        site_settings=site_settings,
+        requestor=None,
+    )
+
+    stock1.refresh_from_db()
+    stock2.refresh_from_db()
+    stock1_quantity_before = stock1.quantity
+    stock2_quantity_before = stock2.quantity
+
+    restock_fulfillment_lines(fulfillment, warehouse1)
+
+    stock1.refresh_from_db()
+    stock2.refresh_from_db()
+    assert stock1.quantity == stock1_quantity_before + 2
+    assert stock2.quantity == stock2_quantity_before + 3
+
+
+def test_restock_fulfillment_lines_with_same_product_multiple_warehouses(
+    order_with_lines, warehouses_with_shipping_zone, site_settings
+):
+    from ...order.actions import fulfill_order_lines
+    from ...order.fetch import OrderLineInfo
+    from ...order.models import Fulfillment, FulfillmentLine
+
+    order = order_with_lines
+    warehouse1, warehouse2 = warehouses_with_shipping_zone
+    order_line = order.lines.first()
+    variant = order_line.variant
+
+    stock1 = Stock.objects.create(
+        warehouse=warehouse1, product_variant=variant, quantity=10
+    )
+    stock2 = Stock.objects.create(
+        warehouse=warehouse2, product_variant=variant, quantity=10
+    )
+
+    fulfillment = Fulfillment.objects.create(order=order, status=FulfillmentStatus.FULFILLED)
+    FulfillmentLine.objects.create(
+        fulfillment=fulfillment, order_line=order_line, quantity=2, stock=stock1
+    )
+    FulfillmentLine.objects.create(
+        fulfillment=fulfillment, order_line=order_line, quantity=3, stock=stock2
+    )
+
+    fulfill_order_lines(
+        [
+            OrderLineInfo(
+                line=order_line, quantity=5, variant=variant, warehouse_pk=warehouse1.pk
+            ),
+        ],
+        site_settings=site_settings,
+        requestor=None,
+    )
+
+    stock1.refresh_from_db()
+    stock2.refresh_from_db()
+    stock1_quantity_before = stock1.quantity
+    stock2_quantity_before = stock2.quantity
+
+    restock_fulfillment_lines(fulfillment, warehouse1)
+
+    stock1.refresh_from_db()
+    stock2.refresh_from_db()
+    assert stock1.quantity == stock1_quantity_before + 2
+    assert stock2.quantity == stock2_quantity_before + 3
+
+
+def test_restock_fulfillment_lines_without_stock_falls_back_to_warehouse_param(
+    order_with_lines, warehouses_with_shipping_zone, site_settings
+):
+    from ...order.actions import fulfill_order_lines
+    from ...order.fetch import OrderLineInfo
+    from ...order.models import Fulfillment, FulfillmentLine
+
+    order = order_with_lines
+    warehouse1, warehouse2 = warehouses_with_shipping_zone
+    order_line = order.lines.first()
+    variant = order_line.variant
+
+    stock = Stock.objects.create(
+        warehouse=warehouse1, product_variant=variant, quantity=10
+    )
+
+    fulfillment = Fulfillment.objects.create(order=order, status=FulfillmentStatus.FULFILLED)
+    FulfillmentLine.objects.create(
+        fulfillment=fulfillment, order_line=order_line, quantity=2, stock=None
+    )
+
+    fulfill_order_lines(
+        [
+            OrderLineInfo(
+                line=order_line, quantity=2, variant=variant, warehouse_pk=warehouse1.pk
+            ),
+        ],
+        site_settings=site_settings,
+        requestor=None,
+    )
+
+    stock.refresh_from_db()
+    stock_quantity_before = stock.quantity
+
+    restock_fulfillment_lines(fulfillment, warehouse1)
+
+    stock.refresh_from_db()
+    assert stock.quantity == stock_quantity_before + 2
+
+
 def test_update_order_status_partially_fulfilled(fulfilled_order):
     # given
     fulfillment = fulfilled_order.fulfillments.first()

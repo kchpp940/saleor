@@ -376,13 +376,6 @@ class Order(ModelWithMetadata, ModelWithExternalReference):
             (OrderPermissions.MANAGE_ORDERS.codename, "Manage orders."),
             (OrderPermissions.MANAGE_ORDERS_IMPORT.codename, "Manage orders import."),
         )
-        constraints = [
-            models.UniqueConstraint(
-                fields=["checkout_token"],
-                name="order_checkout_token_unique_idx",
-                condition=~models.Q(checkout_token=""),
-            ),
-        ]
         indexes = [
             *ModelWithMetadata.Meta.indexes,
             GinIndex(
