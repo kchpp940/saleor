@@ -1664,3 +1664,376 @@ def test_recalculate_transaction_amounts_updates_transaction_modified_at(
     # then
     transaction.refresh_from_db()
     assert transaction.modified_at == calculation_time
+
+
+def test_out_of_order_charge_before_authorization(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that when CHARGE_SUCCESS arrives before AUTHORIZATION_SUCCESS,
+    the amounts are still calculated correctly.
+
+    This simulates webhooks arriving out of order.
+    """
+    # given
+    transaction = transaction_item_generator()
+    authorize_value = Decimal("100.00")
+    charge_value = Decimal("50.00")
+
+    charge_event, auth_event = transaction_events_generator(
+        transaction=transaction,
+        psp_references=["charge-ref", "auth-ref"],
+        types=[
+            TransactionEventType.CHARGE_SUCCESS,
+            TransactionEventType.AUTHORIZATION_SUCCESS,
+        ],
+        amounts=[charge_value, authorize_value],
+    )
+
+    auth_event.created_at = timezone.now() - datetime.timedelta(minutes=5)
+    auth_event.save()
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        authorized_value=authorize_value - charge_value,
+        charged_value=charge_value,
+    )
+
+
+def test_out_of_order_refund_before_charge(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that when REFUND_SUCCESS arrives before CHARGE_SUCCESS,
+    the amounts are still calculated correctly (no negative values).
+
+    This simulates webhooks arriving out of order.
+    """
+    # given
+    transaction = transaction_item_generator()
+    charge_value = Decimal("100.00")
+    refund_value = Decimal("30.00")
+
+    refund_event, charge_event = transaction_events_generator(
+        transaction=transaction,
+        psp_references=["refund-ref", "charge-ref"],
+        types=[
+            TransactionEventType.REFUND_SUCCESS,
+            TransactionEventType.CHARGE_SUCCESS,
+        ],
+        amounts=[refund_value, charge_value],
+    )
+
+    charge_event.created_at = timezone.now() - datetime.timedelta(minutes=5)
+    charge_event.save()
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        charged_value=charge_value - refund_value,
+        refunded_value=refund_value,
+    )
+
+
+def test_out_of_order_cancel_before_authorization(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that when CANCEL_SUCCESS arrives before AUTHORIZATION_SUCCESS,
+    the amounts are still calculated correctly (no negative values).
+
+    This simulates webhooks arriving out of order.
+    """
+    # given
+    transaction = transaction_item_generator()
+    authorize_value = Decimal("100.00")
+    cancel_value = Decimal("50.00")
+
+    cancel_event, auth_event = transaction_events_generator(
+        transaction=transaction,
+        psp_references=["cancel-ref", "auth-ref"],
+        types=[
+            TransactionEventType.CANCEL_SUCCESS,
+            TransactionEventType.AUTHORIZATION_SUCCESS,
+        ],
+        amounts=[cancel_value, authorize_value],
+    )
+
+    auth_event.created_at = timezone.now() - datetime.timedelta(minutes=5)
+    auth_event.save()
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        authorized_value=authorize_value - cancel_value,
+        canceled_value=cancel_value,
+    )
+
+
+def test_complex_out_of_order_scenario(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test complex out-of-order scenario: REFUND, CHARGE, REFUND, CHARGE, AUTH.
+
+    This tests that regardless of webhook arrival order, the final state
+    is calculated correctly based on all events.
+    """
+    # given
+    transaction = transaction_item_generator()
+    authorize_value = Decimal("200.00")
+    first_charge_value = Decimal("80.00")
+    second_charge_value = Decimal("50.00")
+    first_refund_value = Decimal("30.00")
+    second_refund_value = Decimal("20.00")
+
+    events = transaction_events_generator(
+        transaction=transaction,
+        psp_references=[
+            "refund1-ref",
+            "charge1-ref",
+            "refund2-ref",
+            "charge2-ref",
+            "auth-ref",
+        ],
+        types=[
+            TransactionEventType.REFUND_SUCCESS,
+            TransactionEventType.CHARGE_SUCCESS,
+            TransactionEventType.REFUND_SUCCESS,
+            TransactionEventType.CHARGE_SUCCESS,
+            TransactionEventType.AUTHORIZATION_SUCCESS,
+        ],
+        amounts=[
+            first_refund_value,
+            first_charge_value,
+            second_refund_value,
+            second_charge_value,
+            authorize_value,
+        ],
+    )
+
+    auth_event = events[4]
+    charge1_event = events[1]
+    charge2_event = events[3]
+    refund1_event = events[0]
+    refund2_event = events[2]
+
+    auth_event.created_at = timezone.now() - datetime.timedelta(minutes=20)
+    charge1_event.created_at = timezone.now() - datetime.timedelta(minutes=15)
+    charge2_event.created_at = timezone.now() - datetime.timedelta(minutes=10)
+    refund1_event.created_at = timezone.now() - datetime.timedelta(minutes=5)
+    refund2_event.created_at = timezone.now()
+
+    auth_event.save()
+    charge1_event.save()
+    charge2_event.save()
+    refund1_event.save()
+    refund2_event.save()
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    total_charged = first_charge_value + second_charge_value
+    total_refunded = first_refund_value + second_refund_value
+    expected_charged = total_charged - total_refunded
+    expected_authorized = authorize_value - total_charged
+
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        authorized_value=expected_authorized,
+        charged_value=expected_charged,
+        refunded_value=total_refunded,
+    )
+
+
+def test_duplicate_charge_webhook(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that duplicate CHARGE_SUCCESS events with the same PSP reference
+    are handled correctly (only counted once).
+    """
+    # given
+    transaction = transaction_item_generator()
+    authorize_value = Decimal("100.00")
+    charge_value = Decimal("50.00")
+
+    transaction_events_generator(
+        transaction=transaction,
+        psp_references=["auth-ref", "charge-ref", "charge-ref"],
+        types=[
+            TransactionEventType.AUTHORIZATION_SUCCESS,
+            TransactionEventType.CHARGE_SUCCESS,
+            TransactionEventType.CHARGE_SUCCESS,
+        ],
+        amounts=[authorize_value, charge_value, charge_value],
+    )
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        authorized_value=authorize_value - charge_value,
+        charged_value=charge_value,
+    )
+
+
+def test_duplicate_refund_webhook(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that duplicate REFUND_SUCCESS events with the same PSP reference
+    are handled correctly (only counted once).
+    """
+    # given
+    transaction = transaction_item_generator()
+    charge_value = Decimal("100.00")
+    refund_value = Decimal("30.00")
+
+    transaction_events_generator(
+        transaction=transaction,
+        psp_references=["charge-ref", "refund-ref", "refund-ref"],
+        types=[
+            TransactionEventType.CHARGE_SUCCESS,
+            TransactionEventType.REFUND_SUCCESS,
+            TransactionEventType.REFUND_SUCCESS,
+        ],
+        amounts=[charge_value, refund_value, refund_value],
+    )
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        charged_value=charge_value - refund_value,
+        refunded_value=refund_value,
+    )
+
+
+def test_duplicate_authorization_webhook(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that duplicate AUTHORIZATION_SUCCESS events with the same PSP reference
+    are handled correctly (only counted once).
+    """
+    # given
+    transaction = transaction_item_generator()
+    authorize_value = Decimal("100.00")
+
+    transaction_events_generator(
+        transaction=transaction,
+        psp_references=["auth-ref", "auth-ref"],
+        types=[
+            TransactionEventType.AUTHORIZATION_SUCCESS,
+            TransactionEventType.AUTHORIZATION_SUCCESS,
+        ],
+        amounts=[authorize_value, authorize_value],
+    )
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        authorized_value=authorize_value,
+    )
+
+
+def test_duplicate_cancel_webhook(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that duplicate CANCEL_SUCCESS events with the same PSP reference
+    are handled correctly (only counted once).
+    """
+    # given
+    transaction = transaction_item_generator()
+    authorize_value = Decimal("100.00")
+    cancel_value = Decimal("50.00")
+
+    transaction_events_generator(
+        transaction=transaction,
+        psp_references=["auth-ref", "cancel-ref", "cancel-ref"],
+        types=[
+            TransactionEventType.AUTHORIZATION_SUCCESS,
+            TransactionEventType.CANCEL_SUCCESS,
+            TransactionEventType.CANCEL_SUCCESS,
+        ],
+        amounts=[authorize_value, cancel_value, cancel_value],
+    )
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    _assert_amounts(
+        transaction,
+        authorized_value=authorize_value - cancel_value,
+        canceled_value=cancel_value,
+    )
+
+
+def test_pending_amounts_are_never_negative(
+    transaction_item_generator, transaction_events_generator
+):
+    """Test that pending amount fields can never be negative.
+
+    Note: charged_value can be negative (it indicates "anticipated refund"),
+    but pending amounts should never be negative.
+    """
+    # given
+    transaction = transaction_item_generator()
+
+    transaction_events_generator(
+        transaction=transaction,
+        psp_references=["refund-ref", "cancel-ref", "charge-ref", "auth-ref"],
+        types=[
+            TransactionEventType.REFUND_SUCCESS,
+            TransactionEventType.CANCEL_SUCCESS,
+            TransactionEventType.REFUND_REQUEST,
+            TransactionEventType.CHARGE_REQUEST,
+            TransactionEventType.CANCEL_REQUEST,
+        ],
+        amounts=[
+            Decimal("100.00"),
+            Decimal("100.00"),
+            Decimal("50.00"),
+            Decimal("50.00"),
+            Decimal("50.00"),
+        ],
+    )
+
+    # when
+    recalculate_transaction_amounts(transaction)
+
+    # then
+    transaction.refresh_from_db()
+    # authorized_value is clamped to non-negative
+    assert transaction.authorized_value >= Decimal(0)
+    # charged_value can be negative (indicates anticipated refund)
+    # refunded_value is clamped to non-negative
+    assert transaction.refunded_value >= Decimal(0)
+    # canceled_value is clamped to non-negative
+    assert transaction.canceled_value >= Decimal(0)
+    # All pending amounts are clamped to non-negative
+    assert transaction.authorize_pending_value >= Decimal(0)
+    assert transaction.charge_pending_value >= Decimal(0)
+    assert transaction.refund_pending_value >= Decimal(0)
+    assert transaction.cancel_pending_value >= Decimal(0)

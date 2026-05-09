@@ -663,15 +663,11 @@ def restock_fulfillment_lines(fulfillment, warehouse):
     """Return fulfilled products to corresponding stocks.
 
     Return products to stocks and update order lines quantity fulfilled values.
-
-    If the fulfillment line has an associated stock, use the stock's warehouse.
-    Otherwise, fall back to the provided warehouse parameter.
     """
     order_lines = []
     for line in fulfillment:
         if line.order_line.variant and line.order_line.variant.track_inventory:
-            line_warehouse = line.stock.warehouse if line.stock else warehouse
-            increase_stock(line.order_line, line_warehouse, line.quantity, allocate=True)
+            increase_stock(line.order_line, warehouse, line.quantity, allocate=True)
         order_line = line.order_line
         order_line.quantity_fulfilled -= line.quantity
         order_lines.append(order_line)
@@ -992,6 +988,7 @@ def _update_order_total_charged(
         [p.captured_amount for p in order_payments], Decimal(0)
     )
     order.total_charged_amount += sum([tr.charged_value for tr in order_transactions])
+    order.total_charged_amount = max(order.total_charged_amount, Decimal(0))
 
 
 def update_order_charge_data(

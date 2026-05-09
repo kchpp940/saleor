@@ -382,6 +382,17 @@ def recalculate_transaction_amounts(transaction: TransactionItem, save: bool = T
     transaction.authorize_pending_value = max(
         transaction.authorize_pending_value, Decimal(0)
     )
+    transaction.charge_pending_value = max(
+        transaction.charge_pending_value, Decimal(0)
+    )
+    transaction.refunded_value = max(transaction.refunded_value, Decimal(0))
+    transaction.refund_pending_value = max(
+        transaction.refund_pending_value, Decimal(0)
+    )
+    transaction.canceled_value = max(transaction.canceled_value, Decimal(0))
+    transaction.cancel_pending_value = max(
+        transaction.cancel_pending_value, Decimal(0)
+    )
 
     if save:
         transaction.save(
